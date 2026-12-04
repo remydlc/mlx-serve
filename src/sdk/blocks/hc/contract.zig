@@ -106,6 +106,20 @@ fn u2vLaunch(comptime m: u32) metal.Launch {
     };
 }
 
+/// Threadgroup bytes: `nd`'s and `u2v`'s arrays, each role declaring its own.
+fn fusedLaunch(comptime m: u32) metal.Launch {
+    return .{
+        .name = "mlxserve_hc_read_fused",
+        .inputs = &.{ "x_in", "nw", "iw", "eps", "wo_in", "wi_in", "dw_q", "dw_s", "dw_b", "uw_q", "uw_s", "uw_b", "cnt" },
+        .outputs = &.{ "xn_out", "parts_out", "xs_out", "mixed_out", "inj_out" },
+        .source = hd2.FUSED_SOURCE,
+        .header = hd2.PACK8_HEADER,
+        .tg_bytes = 2 * HID + 4 * 8 + 4 * 8 * HC + 4 * 16 * R,
+        .m1 = m,
+        .m2 = m,
+    };
+}
+
 // ── prefill norm ──
 
 /// Which outputs a prefill norm registration reads: the normed and written streams, or the inject projection.
@@ -691,13 +705,19 @@ const Nd = struct {
                 try integerWeights(a, rng, &self.dw, R, K, c.bits, c.gs, false);
             },
         }
-        const rig = &self.rig;
-        rig.reset();
-        const rws: c_int = @intCast(rows);
+        self.rig.reset();
+        self.args = try self.bind(&self.rig);
+        return true;
+    }
+
+    /// The prepared host values as the launch's inputs, in its order, on `rig`.
+    fn bind(self: *const Nd, rig: *metal.Rig) ![9]mlx.mlx_array {
+        const c = self.cfg;
+        const rws: c_int = @intCast(self.shape.rows);
         const words: c_int = @intCast(K * c.bits / 32);
         const dense = c.bits == 16;
         const nw = try rig.input(.bfloat16, &.{ HC, HID }, self.nw);
-        self.args = .{
+        return .{
             try rig.input(.bfloat16, &.{ 1, rws, K }, self.x),
             nw,
             if (c.inj) try rig.input(.bfloat16, &.{ K, HC }, self.iw) else nw,
@@ -708,7 +728,6 @@ const Nd = struct {
             if (dense) nw else try rig.input(.bfloat16, &.{ R, @intCast(K / c.gs) }, self.dw.scales),
             if (dense) nw else try rig.input(.bfloat16, &.{ R, @intCast(K / c.gs) }, self.dw.biases),
         };
-        return true;
     }
 
     pub fn run(self: *Nd) !void {
@@ -920,16 +939,21 @@ const Up = struct {
         }
         const rig = &self.rig;
         rig.reset();
-        const dense = c.bits == 16;
         const xn = try rig.input(.bfloat16, &.{@intCast(rows * K)}, self.xn);
-        self.args = .{
-            xn,
-            try rig.input(.float32, &.{@intCast(rows * HC * pr)}, self.parts),
-            try rig.input(.uint32, &.{ K, @intCast(R * c.bits / 32) }, self.uw.words),
-            if (dense) xn else try rig.input(.bfloat16, &.{ K, @intCast(R / c.gs) }, self.uw.scales),
-            if (dense) xn else try rig.input(.bfloat16, &.{ K, @intCast(R / c.gs) }, self.uw.biases),
-        };
+        const parts = try rig.input(.float32, &.{@intCast(rows * HC * pr)}, self.parts);
+        self.args = .{ xn, parts } ++ try self.bindWeights(rig, xn);
         return true;
+    }
+
+    /// The up weights, scales and biases on `rig`; dense weights bind `none` in the scales' places.
+    fn bindWeights(self: *const Up, rig: *metal.Rig, none: mlx.mlx_array) ![3]mlx.mlx_array {
+        const c = self.cfg;
+        const dense = c.bits == 16;
+        return .{
+            try rig.input(.uint32, &.{ K, @intCast(R * c.bits / 32) }, self.uw.words),
+            if (dense) none else try rig.input(.bfloat16, &.{ K, @intCast(R / c.gs) }, self.uw.scales),
+            if (dense) none else try rig.input(.bfloat16, &.{ K, @intCast(R / c.gs) }, self.uw.biases),
+        };
     }
 
     pub fn run(self: *Up) !void {
@@ -1004,6 +1028,136 @@ const Up = struct {
     }
 };
 
+// ── decode: the one-launch read ──
+
+/// `nd` then `u2v` in one launch (`hd2.FUSED_SOURCE`): their inputs, the up + mix outputs. Bit-equal to the two
+/// launches it replaces; the reference chains theirs, the normed streams and partials rounded as the launches store them.
+const Fused = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    nd: Nd,
+    up: Up,
+    shape: Shape = undefined,
+    args: [13]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, cfg: Cfg) Fused {
+        return .{ .rig = metal.Rig.init(a), .launch = &fused8, .nd = .init(a, &nd8, cfg, .streams), .up = .init(a, &upv8, cfg, true) };
+    }
+
+    pub fn deinit(self: *Fused) void {
+        self.rig.deinit();
+        self.nd.deinit();
+        self.up.deinit();
+    }
+
+    pub fn geometry(self: *const Fused, shape: Shape) ?metal.Geometry {
+        const c = self.nd.cfg;
+        const rows: c_int = @intCast(shape.rows);
+        if (shape.rows < 1 or shape.rows > 16) return null;
+        const inj: c_int = @intFromBool(c.inj);
+        const nnd = (@divExact(R, 8) + inj) * HC;
+        const nup = HID / 16;
+        var g = metal.Geometry{ .grid = .{ 256, nnd * rows + nup, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{rows * K}, .bfloat16);
+        g.out(&.{rows * HC * (R + HC)}, .float32);
+        g.out(&.{if (c.wr) rows * K else 1}, .bfloat16);
+        g.out(&.{rows * HID}, .bfloat16);
+        g.out(&.{rows * HC}, .bfloat16);
+        // The normed streams and partials are the launch's scratch; the written streams are `nd`'s registration's.
+        g.unread = if (c.inj) 0b00111 else 0b10111;
+        g.dtype("T", .bfloat16);
+        g.int("HC", HC);
+        g.int("H", HID);
+        g.int("R", R);
+        g.int("GS", c.gs);
+        g.int("BITS", c.bits);
+        g.int("INJ", inj);
+        g.int("WR", @intFromBool(c.wr));
+        g.int("RPS", 1);
+        g.int("ROWS_TG", 8);
+        g.int("ROWS", rows);
+        g.int("SGS", 8);
+        g.int("NND", nnd);
+        g.int("NUP", nup);
+        return g;
+    }
+
+    pub fn prepare(self: *Fused, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        if (!try self.nd.prepare(shape, fill, seed)) return false;
+        // The up weights only: its activations are the down partials, its stress weights integers.
+        if (!try self.up.prepare(shape, if (fill == .stress) .stress else .random, seed +% 1)) return false;
+        const rig = &self.rig;
+        rig.reset();
+        const nd = try self.nd.bind(rig);
+        const counter = try rig.input(.uint32, &.{8}, &@as([8]f64, @splat(0)));
+        self.args = nd ++ try self.up.bindWeights(rig, nd[1]) ++ [_]mlx.mlx_array{counter};
+        return true;
+    }
+
+    pub fn run(self: *Fused) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const Fused) usize {
+        return self.up.count();
+    }
+
+    fn outputsIn(self: *const Fused, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
+        const a = self.rig.a;
+        const rows = self.shape.rows;
+        var nd = self.nd;
+        const streams = try a.alloc(f64, 2 * rows * K);
+        defer a.free(streams);
+        const parts = try a.alloc(f64, rows * HC * (R + HC));
+        defer a.free(parts);
+        nd.part = .streams;
+        try nd.outputsIn(streams, null, acc, order);
+        nd.part = .partials;
+        try nd.outputsIn(parts, null, acc, order);
+        for (streams[0 .. rows * K]) |*v| v.* = host.rt(.bfloat16, v.*);
+        for (parts) |*v| v.* = host.rt(.float32, v.*);
+        var up = self.up;
+        up.xn = streams[0 .. rows * K];
+        up.parts = parts;
+        try up.outputsIn(want, mag, acc, order);
+    }
+
+    pub fn reference(self: *const Fused, want: []f64, mag: []f64) !void {
+        try self.outputsIn(want, mag, null, .sequential);
+    }
+
+    pub fn simulate(self: *const Fused, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.outputsIn(out, null, acc, order);
+    }
+
+    /// The declared nd and u2v launches chained on the same values.
+    pub fn replaced(self: *Fused) ![]const u8 {
+        var geo = self.nd.geometry(self.shape).?;
+        geo.unread = 0;
+        try self.nd.rig.launch(self.nd.launch, geo, &self.nd.args);
+        self.up.args[0] = self.nd.rig.output(0);
+        self.up.args[1] = self.nd.rig.output(1);
+        try self.up.run();
+        return self.up.rig.outputBytes();
+    }
+
+    /// The shipped read with the one launch armed.
+    fn wrapper(self: *Fused) ![]const u8 {
+        const c = self.nd.cfg;
+        const x = self.args;
+        hd2.resetArmed();
+        const before = hd2.served_fused;
+        const out = (try hd2.read(self.rig.stream(), x[0], x[1], x[6], x[7], x[8], x[9], x[10], x[11], if (c.inj) x[2] else .{ .ctx = null }, x[3], @intCast(self.shape.rows), HC, HID, c.bits, @intCast(c.gs), if (c.wr) .{ .out = x[4], .inj = x[5] } else null)) orelse return error.Declined;
+        defer for ([_]mlx.mlx_array{ out.mixed, out.inj, out.stream }) |o| if (o.ctx != null) {
+            _ = mlx.mlx_array_free(o);
+        };
+        if (hd2.served_fused != before + 1) return error.NotFused;
+        return if (c.inj) self.rig.bytesOf(&.{ out.mixed, out.inj }) else self.rig.bytesOf(&.{out.mixed});
+    }
+};
+
 /// v = T(sum of the streams' partials), then silu (T(v * T(sigmoid(v)))) or the sigmoid alone.
 fn activation(p: [HC]f64, acc: ?spec.Accum, order: spec.Order, silu: bool) Val {
     var m: f64 = 0;
@@ -1067,6 +1221,7 @@ const nd16 = ndLaunch(512);
 const up4 = u2Launch(1024);
 const up16 = u2Launch(1024);
 const upv8 = u2vLaunch(576);
+const fused8 = fusedLaunch(512);
 
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
@@ -1107,6 +1262,13 @@ pub fn register(set: *kc.Set) !void {
     try set.add(Up, .init(a, &upv8, .{ .bits = 8 }, true), decodeSpec("hc_read_u2v 8-bit", .bf16, decode_rows, up_sums), null);
     try set.add(Up, .init(a, &up4, .{ .bits = 4 }, false), decodeSpec("hc_read_u2 4-bit", .bf16, decode_rows, up_sums), null);
     try set.add(Up, .init(a, &up16, .{ .bits = 16, .inj = false }, false), decodeSpec("hc_read_u2 bf16 weights (no inject)", .bf16, decode_one, up_sums), null);
+    // The sums are nd's and u2v's, proven by their registrations; the bits are theirs (gate 3).
+    const chained: spec.Sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "nd's and u2v's sums, each registered" };
+    inline for (.{ Cfg{ .bits = 8 }, Cfg{ .bits = 8, .wr = false }, Cfg{ .bits = 8, .inj = false } }, .{ "", " (no pending write)", " (no inject)" }) |cfg, what| {
+        var fs = decodeSpec("hc_read_fused 8-bit" ++ what, .bf16, decode_rows, chained);
+        fs.replaces = "hc_read_nd -> hc_read_u2v";
+        try set.add(Fused, .init(a, cfg), fs, null);
+    }
 }
 
 // ── tests ──
@@ -1174,5 +1336,14 @@ test "kernel contract hc: each declared launch is the shipped wrapper's, byte fo
         var up = Up.init(a, case[2], case[0], case[3]);
         defer up.deinit();
         try decodeDrift(a, &nd, &up, case[4]);
+    }
+    for ([_]usize{ 1, 4 }) |rows| {
+        var f = Fused.init(a, .{ .bits = 8 });
+        defer f.deinit();
+        try std.testing.expect(try f.prepare(.{ .rows = rows, .n = R, .k = K }, .random, 13));
+        try f.run();
+        const ours = try a.dupe(u8, f.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try f.wrapper(), ours);
     }
 }

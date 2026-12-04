@@ -1,3 +1,6 @@
+// Hooks the one-launch read (`hc_decode2_fused.fmt.metal`) redefines: the up body's wait, the down body's output space.
+#define HC_UP_AWAIT
+#define HC_OUT device
 template <typename T, bool DENSE>
 inline float hc_val(uint q) {
   if (DENSE) return float(as_type<T>(ushort(q)));

@@ -178,3 +178,109 @@ test "hc decode2: a multi-row read matches each row read alone (4/5/6-bit, per-r
     try parityRows(512, 64, 4, 64, 0x2D0DE4, 3);
     for ([_]u32{ 5, 6 }) |bits| try parityRows(2560, 320, bits, 64, 0x2D0DE5 + bits, 5);
 }
+
+fn fusedMatchesTwoLaunch(h: c_int, r: c_int, rows: c_int, seed: u64) !void {
+    const xfm = @import("../../../engines/mlx/transformer.zig");
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const hcf = @import("../../../plugins/qwen4_exp/hc_fused.zig");
+    hcf.hc_fused_override = true;
+    defer hcf.hc_fused_override = null;
+    hc_decode2.rows_override = rows;
+    defer hc_decode2.rows_override = null;
+    defer hc_decode2.fused_override = null;
+    const hc: c_int = 4;
+    const k = hc * h;
+    const down = try quantRandom(rnd, r, k, 8, 64, s);
+    defer down.deinit();
+    const up = try quantRandom(rnd, k, r, 8, 64, s);
+    defer up.deinit();
+    const x = try randBf16(rnd, &.{ 1, rows, k }, 4.0, 0.0, s);
+    defer _ = mlx.mlx_array_free(x);
+    const nw = try randBf16(rnd, &.{ hc, h }, 1.0, 1.0, s);
+    defer _ = mlx.mlx_array_free(nw);
+    const iw = try randBf16(rnd, &.{ k, hc }, 0.1, 0.0, s);
+    defer _ = mlx.mlx_array_free(iw);
+    const wo = try randBf16(rnd, &.{ 1, rows, h }, 2.0, 0.0, s);
+    defer _ = mlx.mlx_array_free(wo);
+    const wi = try randBf16(rnd, &.{ 1, rows, hc, 1 }, 1.0, 1.0, s);
+    defer _ = mlx.mlx_array_free(wi);
+    const cases = [_]struct { inject: bool, pending: bool }{ .{ .inject = true, .pending = false }, .{ .inject = true, .pending = true }, .{ .inject = false, .pending = false } };
+    for (cases) |c| {
+        const inj_w: mlx.mlx_array = if (c.inject) iw else .{ .ctx = null };
+        const pend: ?xfm.HcPending = if (c.pending) .{ .out = wo, .inj = wi } else null;
+        var outs: [2]hcf.HcFusedOut = undefined;
+        for (&outs, [_]bool{ false, true }) |*o, fused| {
+            // A new geometry key per arm: the armed configs bake the choice.
+            hc_decode2.fused_override = fused;
+            hc_decode2.resetArmed();
+            const before = hc_decode2.served_fused;
+            o.* = (try xfm.hcReadFused(s, x, 1, rows, nw, down.w, down.s, down.b, up.w, up.s, up.b, inj_w, 1e-6, hc, h, 8, 64, pend)) orelse return error.HcFusedDeclined;
+            try testing.expectEqual(before + @intFromBool(fused), hc_decode2.served_fused);
+        }
+        defer for (outs) |o| {
+            _ = mlx.mlx_array_free(o.mixed);
+            if (o.inj.ctx != null) _ = mlx.mlx_array_free(o.inj);
+            if (o.stream.ctx != null) _ = mlx.mlx_array_free(o.stream);
+        };
+        inline for (.{ "mixed", "inj", "stream" }) |name| {
+            if (@field(outs[0], name).ctx != null) try expectEqualBits(@field(outs[0], name), @field(outs[1], name), s);
+        }
+    }
+}
+
+test "hc decode2: the one-launch read is the two launches' bytes, at 1 to 16 rows, read after read (Qwen4 geometry)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    for ([_]c_int{ 1, 2, 9, 16 }) |rows| try fusedMatchesTwoLaunch(2048, 256, rows, 0xF05ED + @as(u64, @intCast(rows)));
+    try fusedMatchesTwoLaunch(2560, 320, 1, 0xF05EE);
+}
+
+test "hc decode2: two one-launch reads at one site, evaluated together (a 2-slot x 7-row verify), each read's bytes alone" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const xfm = @import("../../../engines/mlx/transformer.zig");
+    const hcf = @import("../../../plugins/qwen4_exp/hc_fused.zig");
+    hcf.hc_fused_override = true;
+    defer hcf.hc_fused_override = null;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x2510);
+    const rnd = prng.random();
+    const h: c_int = 2048;
+    const r: c_int = 256;
+    const rows: c_int = 7;
+    const hc: c_int = 4;
+    const down = try quantRandom(rnd, r, hc * h, 8, 64, s);
+    defer down.deinit();
+    const up = try quantRandom(rnd, hc * h, r, 8, 64, s);
+    defer up.deinit();
+    const nw = try randBf16(rnd, &.{ hc, h }, 1.0, 1.0, s);
+    defer _ = mlx.mlx_array_free(nw);
+    const iw = try randBf16(rnd, &.{ hc * h, hc }, 0.1, 0.0, s);
+    defer _ = mlx.mlx_array_free(iw);
+    var xs: [2]mlx.mlx_array = undefined;
+    for (&xs) |*x| x.* = try randBf16(rnd, &.{ 1, rows, hc * h }, 4.0, 0.0, s);
+    defer for (xs) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    const before = hc_decode2.served_fused;
+    var both: [2]hcf.HcFusedOut = undefined;
+    for (&both, xs) |*o, x| o.* = (try xfm.hcReadFused(s, x, 1, rows, nw, down.w, down.s, down.b, up.w, up.s, up.b, iw, 1e-6, hc, h, 8, 64, null)) orelse return error.HcFusedDeclined;
+    defer for (both) |o| {
+        _ = mlx.mlx_array_free(o.mixed);
+        _ = mlx.mlx_array_free(o.inj);
+    };
+    try testing.expectEqual(before + 2, hc_decode2.served_fused);
+    // One eval: nothing orders the two launches, so they may run at once.
+    const v = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ both[0].mixed, both[1].mixed, both[0].inj, both[1].inj }, 4);
+    defer _ = mlx.mlx_vector_array_free(v);
+    try mlx.check(mlx.mlx_eval(v));
+    for (both, xs) |o, x| {
+        const one = (try xfm.hcReadFused(s, x, 1, rows, nw, down.w, down.s, down.b, up.w, up.s, up.b, iw, 1e-6, hc, h, 8, 64, null)) orelse return error.HcFusedDeclined;
+        defer {
+            _ = mlx.mlx_array_free(one.mixed);
+            _ = mlx.mlx_array_free(one.inj);
+        }
+        try expectEqualBits(one.mixed, o.mixed, s);
+        try expectEqualBits(one.inj, o.inj, s);
+    }
+}

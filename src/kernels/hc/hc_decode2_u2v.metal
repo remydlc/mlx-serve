@@ -22,6 +22,8 @@ for (int i = 0; i < PU4; ++i) {
   sc[i] = float(uw_s[wrow * (size_t)R_by_gs + (size_t)(k0 / GS)]);
   bi[i] = float(uw_b[wrow * (size_t)R_by_gs + (size_t)(k0 / GS)]);
 }
+// The fused read waits here for the down partials; its weight loads are already in flight.
+HC_UP_AWAIT
 float xnv[ROWS];
 for (int r = 0; r < ROWS; ++r) xnv[r] = float(xn_in[(size_t)r * (size_t)(HC * H) + wrow]);
 for (uint e = tid; e < uint(ROWS * R); e += uint(SGS * 32)) {

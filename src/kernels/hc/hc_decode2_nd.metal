@@ -82,7 +82,7 @@ for (int i = 0; i < PER; ++i) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-device float* pp = parts_out + (size_t)(row * HC + s) * PR;
+HC_OUT float* pp = parts_out + (size_t)(row * HC + s) * PR;
 if (down) {
   float acc[RPS];
   for (int r = 0; r < RPS; ++r) acc[r] = 0.0f;

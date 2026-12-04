@@ -34,11 +34,22 @@ pub const U2_SOURCE = kernelSource("kernels/hc/hc_decode2_u2.metal");
 /// silu) are staged once per threadgroup. Rounding sites are U2_SOURCE's; only the f32 summation order differs.
 pub const U2V_SOURCE = kernelSource("kernels/hc/hc_decode2_u2v.metal");
 
+/// Both launches as one where the vectorized up serves (`upVectorized`): the norm/down body, then the up/mix body behind
+/// a counter, each its own file's text, so a row's bytes are the two launches' bytes.
+/// grid (256, NND*ROWS + NUP, 1), threadgroup 256; NND the down launch's threadgroups a row, NUP the up launch's (SGS 8).
+pub const FUSED_SOURCE = std.fmt.comptimePrint(kernelSource("kernels/hc/hc_decode2_fused.fmt.metal"), .{ ND_SOURCE, U2V_SOURCE });
+
 var engaged = false;
 /// Reads served by the two launches (the tests assert the path engaged).
 pub var served: u64 = 0;
 /// Of those, reads whose up launch took the vectorized kernel.
 pub var served_vec: u64 = 0;
+/// Of those, reads served by the one fused launch.
+pub var served_fused: u64 = 0;
+/// Tests: false keeps the two launches where the fused one would serve (the reference it must match).
+pub var fused_override: ?bool = null;
+/// The fused launch's up threadgroups: 8 simdgroups, so both roles run 256 threads.
+const FUSED_SGS: c_int = 8;
 
 pub var rows_override: ?c_int = null;
 /// Widest read the two launches serve (the verify widths and batched slots).
@@ -100,13 +111,29 @@ fn run(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config,
 }
 
 const Key = struct { hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: c_int, dtype: mlx.mlx_dtype, rows: c_int };
-const Armed = struct { key: Key, nd: mlx.mlx_fast_metal_kernel_config, up: mlx.mlx_fast_metal_kernel_config, upv: ?mlx.mlx_fast_metal_kernel_config };
+const Armed = struct { key: Key, nd: mlx.mlx_fast_metal_kernel_config, up: mlx.mlx_fast_metal_kernel_config, upv: ?mlx.mlx_fast_metal_kernel_config, fused: ?mlx.mlx_fast_metal_kernel_config };
 var nd_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_v_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// A mixed pack's per-layer widths each keep their configs, so no layer re-arms; round-robin eviction.
 var armed: [16]?Armed = @splat(null);
 var armed_next: usize = 0;
+
+/// Tests: drop the armed configs, so the next read arms with the current overrides.
+pub fn resetArmed() void {
+    for (&armed) |*slot| if (slot.*) |old| {
+        freeArmed(old);
+        slot.* = null;
+    };
+}
+
+fn freeArmed(a: Armed) void {
+    _ = mlx.mlx_fast_metal_kernel_config_free(a.nd);
+    _ = mlx.mlx_fast_metal_kernel_config_free(a.up);
+    if (a.upv) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    if (a.fused) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
+}
 
 /// Rows the vectorized up launch serves (hc 4, 8-bit weights, 1..16 rows): its threadgroup holds every row's activations.
 /// One row takes it too, so a row sums in the same order at every row count and a grouped verify stays byte-identical to a
@@ -211,46 +238,71 @@ pub fn read(
             try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * upvSgs(rows) * @divExact(hidden, 2 * upvSgs(rows)), 1, 1 }, 32 * upvSgs(rows), &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "ROWS", rows }, .{ "SGS", upvSgs(rows) } }, dt)
         else
             null;
-        if (armed[armed_next]) |old| {
-            _ = mlx.mlx_fast_metal_kernel_config_free(old.nd);
-            _ = mlx.mlx_fast_metal_kernel_config_free(old.up);
-            if (old.upv) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
-        }
-        const fresh: Armed = .{ .key = key, .nd = nd, .up = up, .upv = upv };
+        errdefer if (upv) |c| {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        };
+        const nup = @divExact(hidden, 2 * FUSED_SGS);
+        const fused: ?mlx.mlx_fast_metal_kernel_config = if (upv != null and (fused_override orelse true))
+            try config(&.{ .{ rows * K, dt }, .{ rows * hc * pr, .float32 }, .{ if (wr == 1) rows * K else 1, dt }, .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 256, groups * hc * rows + nup, 1 }, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG }, .{ "ROWS", rows }, .{ "SGS", FUSED_SGS }, .{ "NND", groups * hc }, .{ "NUP", nup } }, dt)
+        else
+            null;
+        if (armed[armed_next]) |old| freeArmed(old);
+        const fresh: Armed = .{ .key = key, .nd = nd, .up = up, .upv = upv, .fused = fused };
         armed[armed_next] = fresh;
         armed_next = (armed_next + 1) % armed.len;
         break :blk fresh;
     };
-    var nd_out: [3]mlx.mlx_array = undefined;
     const wo = if (pend) |p| p.out else nw;
     const wi = if (pend) |p| p.inj else nw;
     // Dense weights carry no scales; the kernel never reads the operands bound in their place.
     const dsb: [4]mlx.mlx_array = if (dense) .{ nw, nw, nw, nw } else .{ ds, db, us, ub };
-    try run(nd_kernel.?, cfgs.nd, &.{ x, nw, if (inj == 1) iw else nw, eps, wo, wi, dw, dsb[0], dsb[1] }, s, &nd_out);
-    defer _ = mlx.mlx_array_free(nd_out[0]);
-    defer _ = mlx.mlx_array_free(nd_out[1]);
-    errdefer _ = mlx.mlx_array_free(nd_out[2]);
-    var upmix: [2]mlx.mlx_array = undefined;
-    if (cfgs.upv != null and aligned16(uw)) {
-        try run(up_v_kernel.?, cfgs.upv.?, &.{ nd_out[0], nd_out[1], uw, dsb[2], dsb[3] }, s, &upmix);
+    // mixed, inject, written streams
+    var o: [3]mlx.mlx_array = undefined;
+    const fused = cfgs.fused != null and aligned16(uw);
+    if (fused) {
+        if (fused_kernel == null) {
+            const ins = [_][*:0]const u8{ "x_in", "nw", "iw", "eps", "wo_in", "wi_in", "dw_q", "dw_s", "dw_b", "uw_q", "uw_s", "uw_b", "cnt" };
+            const outs = [_][*:0]const u8{ "xn_out", "parts_out", "xs_out", "mixed_out", "inj_out" };
+            fused_kernel = try makeKernel("mlxserve_hc_read_fused", &ins, &outs, FUSED_SOURCE);
+        }
+        // Its own zeroed counter: two reads with no data between them (a batch's slots at one layer) run concurrently.
+        var cnt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cnt);
+        try mlx.check(mlx.mlx_zeros(&cnt, &[_]c_int{8}, 1, .uint32, s));
+        var fo: [5]mlx.mlx_array = undefined;
+        try run(fused_kernel.?, cfgs.fused.?, &.{ x, nw, if (inj == 1) iw else nw, eps, wo, wi, dw, dsb[0], dsb[1], uw, dsb[2], dsb[3], cnt }, s, &fo);
+        _ = mlx.mlx_array_free(fo[0]);
+        _ = mlx.mlx_array_free(fo[1]);
+        o = .{ fo[3], fo[4], fo[2] };
+        served_fused += 1;
         served_vec += 1;
     } else {
-        try run(up_kernel.?, cfgs.up, &.{ nd_out[0], nd_out[1], uw, dsb[2], dsb[3] }, s, &upmix);
+        var nd_out: [3]mlx.mlx_array = undefined;
+        try run(nd_kernel.?, cfgs.nd, &.{ x, nw, if (inj == 1) iw else nw, eps, wo, wi, dw, dsb[0], dsb[1] }, s, &nd_out);
+        defer _ = mlx.mlx_array_free(nd_out[0]);
+        defer _ = mlx.mlx_array_free(nd_out[1]);
+        errdefer _ = mlx.mlx_array_free(nd_out[2]);
+        var upmix: [2]mlx.mlx_array = undefined;
+        if (cfgs.upv != null and aligned16(uw)) {
+            try run(up_v_kernel.?, cfgs.upv.?, &.{ nd_out[0], nd_out[1], uw, dsb[2], dsb[3] }, s, &upmix);
+            served_vec += 1;
+        } else {
+            try run(up_kernel.?, cfgs.up, &.{ nd_out[0], nd_out[1], uw, dsb[2], dsb[3] }, s, &upmix);
+        }
+        o = .{ upmix[0], upmix[1], nd_out[2] };
     }
-    var stream = nd_out[2];
-    if (wr == 0) {
-        _ = mlx.mlx_array_free(stream);
-        stream = .{ .ctx = null };
-    }
-    var inj_out = upmix[1];
     if (inj == 0) {
-        _ = mlx.mlx_array_free(inj_out);
-        inj_out = .{ .ctx = null };
+        _ = mlx.mlx_array_free(o[1]);
+        o[1] = .{ .ctx = null };
+    }
+    if (wr == 0) {
+        _ = mlx.mlx_array_free(o[2]);
+        o[2] = .{ .ctx = null };
     }
     if (!engaged) {
         engaged = true;
-        log.info("[qwen4] two-launch hyper-connection read engaged: hc={d} hidden={d} lowrank={d} {d}-bit g{d}\n", .{ hc, hidden, R, bits, group_size });
+        log.info("[qwen4] {s} hyper-connection read engaged: hc={d} hidden={d} lowrank={d} {d}-bit g{d}\n", .{ if (fused) "one-launch" else "two-launch", hc, hidden, R, bits, group_size });
     }
     served += 1;
-    return .{ .mixed = upmix[0], .inj = inj_out, .stream = stream };
+    return .{ .mixed = o[0], .inj = o[1], .stream = o[2] };
 }
